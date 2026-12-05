@@ -13,7 +13,7 @@
   import WarpCard from './WarpCard.svelte';
   import { api, fieldErrors } from '#lib/api/client.ts';
   import { toast } from '#lib/stores/toasts.svelte.ts';
-  import type { NodeView, OutboundView, Routing, RuleView } from '#lib/api/generated/index.ts';
+  import type { NodeView, OutboundInput, OutboundView, Routing, RuleView } from '#lib/api/generated/index.ts';
 
   let routing = $state<Routing | null>(null);
   let nodes = $state<NodeView[]>([]);
@@ -26,7 +26,7 @@
   let editing = $state<number | null>(null);
   let scope = $state<number | null>(null);
   let warpRevision = $state(0);
-  let form = $state({ name: '', kind: 'socks5', server: '', username: '', password: '', udp: false, link: '', fallback: '' });
+  let form = $state({ name: '', kind: 'socks5', server: '', username: '', password: '', udp: false, node: '', link: '', fallback: '' });
   let rule = $state({ pattern: '', outbound: 'direct', udp: '' });
   let fields = $state<Record<string, string>>({});
   let formError = $state('');
@@ -35,7 +35,7 @@
   const kinds = [
     { value: 'socks5', label: 'SOCKS5', detail: 'TCP, UDP optional' },
     { value: 'http', label: 'HTTP CONNECT', detail: 'TCP only' },
-    { value: 'fiend', label: 'Another fiend node', detail: 'TCP and UDP' },
+    { value: 'fiend', label: 'Fiend', detail: 'TCP and UDP' },
     { value: 'warp', label: 'Cloudflare WARP', detail: 'TCP only' },
     { value: 'block', label: 'Block' },
     { value: 'direct', label: 'Direct' }
@@ -59,6 +59,13 @@
   const actionTone = (value: string) => (value === '@block' ? 'danger' : value === '@warp' ? 'accent' : '');
   const actionIcon = (value: string) => (value === '@block' ? 'block' : value === '@warp' ? 'shield' : value === 'direct' ? 'route' : 'swap');
   const localNodes = $derived(nodes.filter((node) => node.local));
+  const savedOutbound = $derived(routing?.outbounds.find((item) => item.id === editing));
+  const showUdpFallback = $derived(
+    form.kind === 'http' || form.kind === 'warp' || (form.kind === 'socks5' && !form.udp) ||
+    (form.kind === 'block' && savedOutbound?.kind === 'block' && !!savedOutbound.udp_fallback)
+  );
+  const hasSavedLink = $derived(savedOutbound?.kind === 'fiend' && savedOutbound.link_node_id === null);
+  const targetNodes = $derived(nodes.filter((node) => node.id !== scope && (nodes.length > 1 || node.id === savedOutbound?.link_node_id)));
 
   async function load() {
     try {
@@ -87,8 +94,8 @@
     fields = {};
     formError = '';
     form = item
-      ? { name: item.name, kind: item.kind, server: item.server ?? '', username: item.username ?? '', password: '', udp: item.udp, link: item.link_node_id ? String(item.link_node_id) : '', fallback: item.udp_fallback ?? '' }
-      : { name: '', kind: 'socks5', server: '', username: '', password: '', udp: false, link: '', fallback: '' };
+      ? { name: item.name, kind: item.kind, server: item.kind === 'fiend' ? '' : item.server ?? '', username: item.username ?? '', password: '', udp: item.udp, node: item.link_node_id === null ? '' : String(item.link_node_id), link: '', fallback: item.udp_fallback ?? '' }
+      : { name: '', kind: 'socks5', server: '', username: '', password: '', udp: false, node: '', link: '', fallback: '' };
     outboundOpen = true;
   }
 
@@ -106,20 +113,23 @@
     fields = {};
     formError = '';
     if (!form.name.trim()) fields.name = 'Enter a name.';
-    if ((form.kind === 'socks5' || form.kind === 'http') && !form.server.trim()) fields.server = 'Enter host:port.';
-    if (form.kind === 'fiend' && !form.link) fields.link_node_id = 'Choose a node.';
+    const proxy = form.kind === 'socks5' || form.kind === 'http';
+    if (proxy && !form.server.trim()) fields.server = 'Enter host:port.';
+    const fiend = form.kind === 'fiend';
+    if (fiend && !form.node && !form.link.trim() && !hasSavedLink) fields.link = 'Enter a Fiend link from the exit node.';
     if (Object.keys(fields).length) return;
     busy = true;
-    const body = {
+    const body: OutboundInput = {
       node_id: scope,
       name: form.name.trim(),
       kind: form.kind,
-      server: form.server.trim() || null,
-      username: form.username.trim() || null,
-      password: form.password || null,
+      server: proxy ? form.server.trim() : null,
+      username: proxy ? form.username.trim() || null : null,
+      password: proxy ? form.password || null : null,
       udp: form.udp,
-      link_node_id: form.link ? Number(form.link) : null,
-      udp_fallback: form.fallback || null
+      link: fiend && !form.node ? form.link.trim() || null : null,
+      link_node_id: fiend && form.node ? Number(form.node) : null,
+      udp_fallback: showUdpFallback ? form.fallback || null : null
     };
     try {
       if (editing === null) await api.post('/outbounds', body);
@@ -278,7 +288,7 @@
                   <tr>
                     <td class="mono name-col">{item.name}</td>
                     <td><span class="badge">{kinds.find((kind) => kind.value === item.kind)?.label ?? item.kind}</span></td>
-                    <td class="mono">{item.kind === 'fiend' ? nodes.find((other) => other.id === item.link_node_id)?.name ?? '—' : item.server ?? '—'}{#if item.username} <span class="muted">· {item.username}</span>{/if}</td>
+                    <td class="mono">{(item.link_node_id !== null ? nodes.find((other) => other.id === item.link_node_id)?.name : item.server) ?? '—'}{#if item.username} <span class="muted">· {item.username}</span>{/if}</td>
                     <td><span class="badge {item.udp ? 'green' : ''}">{item.udp ? 'Enabled' : item.udp_fallback ? `Via ${item.udp_fallback}` : 'Blocked'}</span></td>
                     <td class="actions">
                       <IconButton icon="edit" label="Edit {item.name}" onclick={() => editOutbound(item)} />
@@ -290,7 +300,7 @@
             </table>
           </div>
         {:else}
-          <EmptyState icon="swap" title="No custom outbounds" message="Define an external SOCKS5 or HTTP CONNECT proxy to use as a rule target." compact>
+          <EmptyState icon="swap" title="No custom outbounds" message="Add a named outbound, then select it as the action in a routing rule." compact>
             {#snippet actions()}
               <Button size="compact" icon="plus" onclick={() => editOutbound(null)}>Add outbound</Button>
             {/snippet}
@@ -309,11 +319,11 @@
   </div>
 {/if}
 
-<Dialog bind:open={outboundOpen} title={editing === null ? 'Add outbound' : 'Edit outbound'}>
+<Dialog bind:open={outboundOpen} onclose={() => (form.link = '')} title={editing === null ? 'Add outbound' : 'Edit outbound'}>
   <form id="outbound-form" novalidate class="stack" onsubmit={saveOutbound}>
     {#if formError}<p class="note error" role="alert">{formError}</p>{/if}
     <Field label="Name" id="outbound-name" error={fields.name}><input id="outbound-name" bind:value={form.name} /></Field>
-    <Field label="Type" id="outbound-kind" error={fields.kind}><Select id="outbound-kind" bind:value={form.kind} options={kinds.filter((kind) => !['warp', 'block', 'direct', 'fiend'].includes(kind.value) || (editing !== null && kind.value === form.kind))} label="Type" /></Field>
+    <Field label="Type" id="outbound-kind" error={fields.kind}><Select id="outbound-kind" bind:value={form.kind} options={kinds} label="Type" /></Field>
     {#if form.kind === 'socks5' || form.kind === 'http'}
       <Field label="Proxy server" id="outbound-server" error={fields.server}><input id="outbound-server" bind:value={form.server} placeholder="127.0.0.1:1080" /></Field>
       <div class="grid-2">
@@ -323,9 +333,18 @@
       {#if form.kind === 'socks5'}<Switch id="outbound-udp" bind:checked={form.udp} label="The proxy supports UDP ASSOCIATE" />{/if}
     {/if}
     {#if form.kind === 'fiend'}
-      <Field label="Node" id="outbound-link" error={fields.link_node_id}><Select id="outbound-link" bind:value={form.link} label="Node" options={nodes.filter((item) => item.id !== scope).map((item) => ({ value: String(item.id), label: item.name, detail: item.address }))} /></Field>
+      {#if targetNodes.length}
+        <Field label="Exit" id="outbound-node" error={fields.link_node_id}>
+          <Select id="outbound-node" bind:value={form.node} label="Exit" options={[{ value: '', label: 'External Fiend link' }, ...targetNodes.map((item) => ({ value: String(item.id), label: item.name, detail: item.address }))]} />
+        </Field>
+      {/if}
+      {#if !form.node}
+        <Field label="Exit link" id="outbound-link" error={fields.link} help={hasSavedLink ? 'Leave empty to keep the saved link.' : 'Paste a fiend:// link from the exit node.'}>
+          <input id="outbound-link" type="password" autocomplete="off" spellcheck="false" bind:value={form.link} />
+        </Field>
+      {/if}
     {/if}
-    {#if form.kind === 'http' || form.kind === 'warp' || (form.kind === 'socks5' && !form.udp)}
+    {#if showUdpFallback}
       <Field label="UDP traffic" id="outbound-fallback" error={fields.udp_fallback}>
         <Select id="outbound-fallback" bind:value={form.fallback} label="UDP traffic" options={[{ value: '', label: 'Block UDP' }, { value: 'direct', label: 'direct' }, ...available.filter((item) => item.udp && item.name !== form.name).map((item) => ({ value: item.name, label: item.name, detail: item.kind }))]} />
       </Field>
@@ -340,7 +359,7 @@
 <Dialog bind:open={ruleOpen} title={editing === null ? 'Add rule' : 'Edit rule'}>
   <form id="rule-form" novalidate class="stack" onsubmit={saveRule}>
     {#if formError}<p class="note error" role="alert">{formError}</p>{/if}
-    <Field label="Patterns" id="rule-pattern" error={fields.pattern} help="One per line: domain:example.com, full:www.example.com, keyword:ads, ip:10.0.0.0/8"><textarea id="rule-pattern" spellcheck="false" bind:value={rule.pattern}></textarea></Field>
+    <Field label="Patterns" id="rule-pattern" error={fields.pattern} help="One per line: domain:example.com, full:www.example.com, keyword:ads, ip:10.0.0.0/8. Use * alone for all destinations. Put specific rules first."><textarea id="rule-pattern" spellcheck="false" bind:value={rule.pattern}></textarea></Field>
     <Field label="Action" id="rule-outbound" error={fields.outbound}><Select id="rule-outbound" bind:value={rule.outbound} options={outboundOptions} label="Action" /></Field>
     {#if rule.outbound === '@warp'}
       <Field label="UDP traffic" id="rule-udp" error={fields.udp_fallback} help="WARP carries TCP. Traffic routed to WARP stops when the tunnel is unavailable.">

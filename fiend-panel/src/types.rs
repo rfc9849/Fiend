@@ -311,6 +311,7 @@ pub struct OutboundInput {
     pub username: Option<String>,
     pub password: Option<String>,
     pub udp: bool,
+    pub link: Option<String>,
     pub link_node_id: Option<i64>,
     pub udp_fallback: Option<String>,
 }

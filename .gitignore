@@ -3,3 +3,4 @@
 *.p12
 *.keystore
 .DS_Store
+.idea

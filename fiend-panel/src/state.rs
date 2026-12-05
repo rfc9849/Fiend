@@ -240,15 +240,20 @@ pub async fn outbound_kind(app: &App, row: &OutboundRow) -> ApiResult<OutboundKi
             username: text("username"),
             password: text("password"),
         },
-        "fiend" => {
-            let target = config
-                .get("node_id")
-                .and_then(serde_json::Value::as_i64)
-                .ok_or_else(|| ApiError::bad("The chain outbound needs a node"))?;
-            OutboundKind::Fiend {
-                link: chain_link(app, target).await?,
-            }
-        }
+        "fiend" => OutboundKind::Fiend {
+            link: match text("link") {
+                Some(link) => link,
+                None => {
+                    let target = config
+                        .get("node_id")
+                        .and_then(serde_json::Value::as_i64)
+                        .ok_or_else(|| {
+                            ApiError::bad("The Fiend outbound needs a link or a node.")
+                        })?;
+                    chain_link(app, target).await?
+                }
+            },
+        },
         _ => return Err(ApiError::bad("Unknown outbound type")),
     })
 }

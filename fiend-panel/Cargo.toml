@@ -6,7 +6,6 @@ edition = "2024"
 
 [dependencies]
 fiend-core = { path = "../fiend-core" }
-fiend-rules = { path = "../fiend-rules" }
 argon2 = "=0.6.0"
 axum = "=0.8.9"
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }

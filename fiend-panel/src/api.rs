@@ -1797,19 +1797,52 @@ async fn outbound_config(
             config
         }
         "fiend" => {
-            let target = input
-                .link_node_id
-                .ok_or_else(|| ApiError::field("link_node_id", "Choose a node."))?;
-            if Some(target) == input.node_id {
-                return Err(ApiError::field(
-                    "link_node_id",
-                    "A node cannot chain to itself.",
-                ));
+            let link = input
+                .link
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(target) = input.link_node_id {
+                if link.is_some() {
+                    return Err(ApiError::field(
+                        "link",
+                        "Choose a node or enter a Fiend link.",
+                    ));
+                }
+                if Some(target) == input.node_id {
+                    return Err(ApiError::field(
+                        "link_node_id",
+                        "A node cannot chain to itself.",
+                    ));
+                }
+                state::chain_link(app, target)
+                    .await
+                    .map_err(|error| ApiError::field("link_node_id", error.message))?;
+                serde_json::json!({ "node_id": target })
+            } else {
+                let link = link
+                    .or_else(|| old.get("link").and_then(serde_json::Value::as_str))
+                    .ok_or_else(|| {
+                        ApiError::field("link", "Enter a Fiend link from the exit node.")
+                    })?;
+                let share = fiend_core::share::decode(link)
+                    .map_err(|error| ApiError::field("link", error.to_string()))?;
+                for node in state::nodes(app).await? {
+                    let entry = state::authority(&node.address, node.port);
+                    if input.node_id.is_none_or(|id| id == node.id)
+                        && share
+                            .servers
+                            .iter()
+                            .any(|exit| exit.eq_ignore_ascii_case(&entry))
+                    {
+                        return Err(ApiError::field(
+                            "link",
+                            "The exit link includes the entry node.",
+                        ));
+                    }
+                }
+                serde_json::json!({ "link": link, "server": share.servers.join(", ") })
             }
-            state::chain_link(app, target)
-                .await
-                .map_err(|error| ApiError::field("link_node_id", error.message))?;
-            serde_json::json!({ "node_id": target })
         }
         _ => return Err(ApiError::field("kind", "Choose an outbound type.")),
     };
@@ -1856,18 +1889,25 @@ async fn create_outbound(
 ) -> ApiResult<Json<Created>> {
     let config = outbound_config(&app, &input, None).await?;
     let mut transaction = app.db.begin().await?;
-    let id: i64 = sqlx::query_scalar("INSERT INTO outbounds (node_id, name, kind, config, udp_fallback) VALUES (?, ?, ?, ?, ?) RETURNING id")
-        .bind(input.node_id)
-        .bind(&input.name)
-        .bind(&input.kind)
-        .bind(config.to_string())
-        .bind(input.udp_fallback.as_deref().filter(|fallback| !fallback.is_empty()))
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|error| match ApiError::from(error) {
-            error if error.status == StatusCode::CONFLICT => ApiError::field("name", "This name is already in use."),
-            error => error,
-        })?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO outbounds (node_id, name, kind, config, udp_fallback)
+         SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
+             SELECT 1 FROM outbounds WHERE node_id IS ?1 AND name = ?2
+         ) RETURNING id",
+    )
+    .bind(input.node_id)
+    .bind(&input.name)
+    .bind(&input.kind)
+    .bind(config.to_string())
+    .bind(
+        input
+            .udp_fallback
+            .as_deref()
+            .filter(|fallback| !fallback.is_empty()),
+    )
+    .fetch_optional(&mut *transaction)
+    .await?
+    .ok_or_else(|| ApiError::field("name", "This name is already in use."))?;
     transaction.commit().await?;
     if let Err(error) = validate_routing(&app).await {
         sqlx::query("DELETE FROM outbounds WHERE id = ?")
@@ -1904,8 +1944,11 @@ async fn edit_outbound(
         return Err(ApiError::bad("An outbound cannot move to another node."));
     }
     let config = outbound_config(&app, &input, Some(&previous)).await?;
-    sqlx::query(
-        "UPDATE outbounds SET name = ?, kind = ?, config = ?, udp_fallback = ? WHERE id = ?",
+    let result = sqlx::query(
+        "UPDATE outbounds SET name = ?1, kind = ?2, config = ?3, udp_fallback = ?4
+         WHERE id = ?5 AND NOT EXISTS (
+             SELECT 1 FROM outbounds WHERE node_id IS ?6 AND name = ?1 AND id != ?5
+         )",
     )
     .bind(&input.name)
     .bind(&input.kind)
@@ -1917,8 +1960,12 @@ async fn edit_outbound(
             .filter(|fallback| !fallback.is_empty()),
     )
     .bind(id)
+    .bind(input.node_id)
     .execute(&app.db)
     .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::field("name", "This name is already in use."));
+    }
     if previous.name != input.name {
         sqlx::query(
             "UPDATE rules SET outbound = ? WHERE outbound = ? AND (node_id IS ? OR ? IS NULL)",
@@ -2009,7 +2056,7 @@ async fn check_rule(app: &App, input: &RuleInput) -> ApiResult<()> {
     if input.pattern.trim().is_empty() {
         return Err(ApiError::field("pattern", "Enter at least one pattern."));
     }
-    fiend_rules::parse_list(&input.pattern, true)
+    fiend_core::node::outbound::parse_pattern(&input.pattern)
         .map_err(|error| ApiError::field("pattern", error.to_string()))?;
     if !matches!(input.outbound.as_str(), "direct" | "@warp" | "@block") {
         let found: bool = sqlx::query_scalar(

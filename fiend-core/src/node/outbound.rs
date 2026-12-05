@@ -104,6 +104,14 @@ fn check_credentials(username: &Option<String>, password: &Option<String>) -> io
     Ok(())
 }
 
+pub fn parse_pattern(pattern: &str) -> Result<Option<RuleList>, fiend_rules::RuleError> {
+    if pattern.trim() == "*" {
+        Ok(None)
+    } else {
+        fiend_rules::parse_list(pattern, true).map(Some)
+    }
+}
+
 pub fn validate(outbounds: &[Outbound], rules: &[Rule], warp: &WarpSettings) -> io::Result<()> {
     if outbounds.len() > MAX_OUTBOUNDS || rules.len() > MAX_RULES {
         return Err(invalid("too many outbounds or rules"));
@@ -171,8 +179,7 @@ pub fn validate(outbounds: &[Outbound], rules: &[Rule], warp: &WarpSettings) -> 
                 rule.outbound
             )));
         }
-        fiend_rules::parse_list(&rule.pattern, true)
-            .map_err(|error| invalid(format!("rule pattern: {error}")))?;
+        parse_pattern(&rule.pattern).map_err(|error| invalid(format!("rule pattern: {error}")))?;
     }
     if let Some(every) = warp.rotate_every
         && !(3600..=30 * 86400).contains(&every)
@@ -206,7 +213,7 @@ pub struct Runtime {
 }
 
 pub struct Router {
-    rules: Vec<(RuleList, usize)>,
+    rules: Vec<(Option<RuleList>, usize)>,
     outbounds: Vec<Arc<Runtime>>,
 }
 
@@ -265,8 +272,7 @@ impl Router {
         }
         let mut table = Vec::with_capacity(rules.len());
         for rule in rules {
-            let list = fiend_rules::parse_list(&rule.pattern, true)
-                .map_err(|error| invalid(error.to_string()))?;
+            let list = parse_pattern(&rule.pattern).map_err(|error| invalid(error.to_string()))?;
             let index = runtimes
                 .iter()
                 .position(|runtime| runtime.config.id == rule.outbound)
@@ -287,7 +293,7 @@ impl Router {
         let index = self
             .rules
             .iter()
-            .find(|(list, _)| list.matches(host))
+            .find(|(list, _)| list.as_ref().is_none_or(|list| list.matches(host)))
             .map_or(0, |(_, index)| *index);
         self.outbounds[index].clone()
     }

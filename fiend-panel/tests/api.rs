@@ -19,6 +19,7 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
 const CONTROL: [u8; 32] = [0x6b; 32];
+const TEMPLATE: &str = include_str!("../../fiend-core/testdata/template.json");
 
 struct Temp(PathBuf);
 impl Temp {
@@ -732,6 +733,167 @@ async fn local_node_sync_links_statistics_and_limits() {
     let (status, closed) = panel.del(&format!("/api/users/{alice}/sessions")).await;
     assert_eq!(status, StatusCode::OK, "{closed}");
     assert!(closed[0]["closed"].is_u64() && closed[0]["error"].is_null());
+}
+
+fn exit_link(server: &str, secret: [u8; 32]) -> String {
+    fiend_core::share::encode(&fiend_core::share::Share {
+        name: "exit".into(),
+        servers: vec![server.into()],
+        secret,
+        template: fiend_core::fingerprint::Template::from_json(TEMPLATE).unwrap(),
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn fiend_outbound_links_are_validated_and_write_only() {
+    use fiend_core::node::outbound::OutboundKind;
+
+    let dir = Temp::new();
+    let mut panel = Panel::new(&dir.0).await;
+    panel.setup().await;
+    let input = |link: Option<&str>, node: Option<i64>| json!({"name": "exit", "kind": "fiend", "udp": true, "link": link, "link_node_id": node});
+    let first = exit_link("one.example:443", rand::random());
+    for body in [
+        input(None, None),
+        input(Some("fiend://bad"), None),
+        input(Some(&first), Some(1)),
+    ] {
+        let (status, error) = panel.post("/api/outbounds", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["field"], "link");
+    }
+    let body = input(Some(&first), None);
+    let (status, created) = panel.post("/api/outbounds", body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!("/api/outbounds/{}", created["id"]);
+    let (status, error) = panel.post("/api/outbounds", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["field"], "name");
+
+    let second = exit_link("two.example:443", rand::random());
+    for (replacement, expected, target) in [
+        (None, &first, "one.example:443"),
+        (Some(second.as_str()), &second, "two.example:443"),
+    ] {
+        let (status, _) = panel.put(&path, input(replacement, None)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, routing) = panel.get("/api/routing").await;
+        let view = &routing["outbounds"][0];
+        assert_eq!(view["server"], target);
+        assert_eq!(view["udp"], true);
+        assert!(!routing.to_string().contains("fiend://"));
+        let (outbounds, _, _) = fiend_panel::state::routing_for(&panel.app, 1)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&outbounds[..], [outbound] if matches!(&outbound.kind, OutboundKind::Fiend { link } if link == expected))
+        );
+    }
+    let (_, audit) = panel.get("/api/audit").await;
+    assert!(!audit.to_string().contains("fiend://"));
+}
+
+#[tokio::test]
+async fn two_fiend_exits_route_traffic_after_panel_reopen() {
+    let dir = Temp::new();
+    let (address, entry) = start_node(&dir.0).await;
+    let mut panel = Panel::new(&dir.0).await;
+    panel.setup().await;
+    let template = fiend_core::fingerprint::Template::from_json(TEMPLATE).unwrap();
+    let disguise: i64 = sqlx::query_scalar("INSERT INTO disguises (name, origin_host, origin_port, template_raw, origin_profile, created_at) VALUES ('test', '127.0.0.1', 9, ?, ?, 0) RETURNING id")
+        .bind(&template.raw)
+        .bind(serde_json::to_string(&entry.desired_state().origin_profile).unwrap())
+        .fetch_one(&panel.app.db).await.unwrap();
+    let secret: [u8; 32] = rand::random();
+    let id: i64 = sqlx::query_scalar("INSERT INTO nodes (name, address, port, local, control_secret, service_secret, disguise_id, created_at) VALUES ('entry', '127.0.0.1', ?, 1, ?, ?, ?, 0) RETURNING id")
+        .bind(i64::from(address.port())).bind(hex::encode(CONTROL)).bind(hex::encode(secret)).bind(disguise)
+        .fetch_one(&panel.app.db).await.unwrap();
+
+    let self_link = exit_link(&address.to_string(), secret);
+    let managed = json!({"name": "managed", "kind": "fiend", "udp": true, "link_node_id": id});
+    let (status, error) = panel
+        .post(
+            "/api/outbounds",
+            json!({
+                "name": "self", "kind": "fiend", "udp": true, "link": self_link
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["field"], "link");
+    let (status, _) = panel.post("/api/outbounds", managed).await;
+    assert_eq!(status, StatusCode::OK);
+    let (outbounds, _, _) = fiend_panel::state::routing_for(&panel.app, id + 1)
+        .await
+        .unwrap();
+    let fiend_core::node::outbound::OutboundKind::Fiend { link } = &outbounds[0].kind else {
+        panic!("expected a Fiend outbound")
+    };
+    assert_eq!(fiend_core::share::decode(link).unwrap().secret, secret);
+
+    let mut exits = Vec::new();
+    for (name, pattern) in [("named", "full:localhost"), ("rest", "*")] {
+        let exit_dir = Temp::new();
+        let (addr, exit) = start_node(&exit_dir.0).await;
+        let key: [u8; 32] = rand::random();
+        let mut state = exit.desired_state();
+        state.version += 1;
+        state.users.push(
+            serde_json::from_value(
+                json!({"id": "entry", "secret": hex::encode(key), "enabled": true}),
+            )
+            .unwrap(),
+        );
+        exit.apply(state).await.unwrap();
+        let (status, _) = panel.post("/api/outbounds", json!({
+            "name": name, "kind": "fiend", "udp": true, "link": exit_link(&addr.to_string(), key)
+        })).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = panel
+            .post("/api/rules", json!({"pattern": pattern, "outbound": name}))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        exits.push((exit_dir, exit));
+    }
+
+    drop(panel);
+    let panel = Panel::new(&dir.0).await;
+    panel.app.sync.ensure(&panel.app, id);
+    assert!(wait_for(async || entry.desired_state().rules.len() == 2).await);
+    assert_eq!(entry.desired_state().outbounds.len(), 2);
+    for target in [
+        Address::domain("printer", 443),
+        Address::domain("www.example", 443),
+        Address::from_authority("[::1]:443").unwrap(),
+    ] {
+        assert_eq!(entry.router().route(&target).config.id, "rest");
+    }
+
+    let client = Client::new(ClientConfig::new(address.to_string(), secret, template));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dest = Address::domain("localhost", echo().await.port());
+        let mut lane = client.open_tcp(&dest).await.unwrap();
+        lane.write_all(b"tcp").await.unwrap();
+        let mut reply = [0; 3];
+        lane.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"tcp");
+        assert!(exits[0].1.stats().users[0].used_traffic > 0);
+        assert_eq!(exits[1].1.stats().users[0].used_traffic, 0);
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = Address::Ip(socket.local_addr().unwrap());
+        let mut flow = client.open_udp(&dest).await.unwrap();
+        flow.send(b"udp").await.unwrap();
+        let (size, peer) = socket.recv_from(&mut reply).await.unwrap();
+        assert_eq!(&reply[..size], b"udp");
+        socket.send_to(&reply[..size], peer).await.unwrap();
+        assert_eq!(flow.recv().await.unwrap().unwrap().payload, b"udp");
+        assert!(exits[1].1.stats().users[0].used_traffic > 0);
+    })
+    .await
+    .unwrap();
+    client.close();
 }
 
 #[tokio::test]
